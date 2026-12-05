@@ -2,9 +2,23 @@
     import { ref, onMounted, onUnmounted } from 'vue';
     import { useRoute, useRouter } from 'vue-router';
 
-    const POSITIONS   = ['QB','RB','FB','WR','TE','OT','OG','C','DE','DT','LB','CB','S','K','P','LS'];
-    const CONFERENCES = ['AAC','ACC','Big 12','Big Ten','C-USA','Ind','MAC','MWC','PAC-12','SEC','Sun Belt'];
-    const YEARS       = Array.from({ length: 24 }, (_, i) => 2026 - i);
+    // Values must match the server's allowlists in server/guysFilters.js
+    // (POSITION_GROUPS keys, CONFERENCES, and seasons from FIRST_STATS_SEASON on).
+    const POSITIONS   = ['QB','RB','FB','WR','TE','OL','OT','G','C','DL','DE','DT','LB','DB','CB','S','K','P','LS'];
+    const CONFERENCES = [
+        'ACC','American Athletic','Big 12','Big East','Big Ten','Conference USA','FBS Independents',
+        'Mid-American','Mountain West','Pac-10','Pac-12','SEC','Sun Belt','Western Athletic',
+    ];
+    const FIRST_STATS_SEASON = 2004;
+    const LATEST_SEASON = new Date().getMonth() >= 7 ? new Date().getFullYear() : new Date().getFullYear() - 1;
+    const YEARS       = Array.from({ length: LATEST_SEASON - FIRST_STATS_SEASON + 1 }, (_, i) => LATEST_SEASON - i);
+    const MAX_QUERY_LENGTH = 200;
+    const EXAMPLE_QUERIES = [
+        'Prominent Michigan players from the Rich Rod era',
+        'Quarterbacks who played for Curt Cignetti',
+        'Big 12 running backs from the 2000s',
+        'SEC defensive stars from 2010 to 2015',
+    ];
     const SCHOOLS = [
         'Air Force','Akron','Alabama','App State','Arizona','Arizona State',
         'Arkansas','Arkansas State','Army','Auburn','Ball State','Baylor',
@@ -52,6 +66,10 @@
     const isFilterOpen = ref({position: false, school: false, conference: false, year: false});
     const filters = ref({ position: [], school: [], conference: [], year: [] });
     const groupRefs = ref({});
+    const query = ref('');
+    const interpretation = ref(null);
+    const showAdvanced = ref(false);
+    const placeholder = `e.g. ${EXAMPLE_QUERIES[Math.floor(Math.random() * EXAMPLE_QUERIES.length)]}`;
 
     function onDocClick(e) {
         for (const key of Object.keys(isFilterOpen.value)) {
@@ -65,6 +83,7 @@
     onUnmounted(() => { document.removeEventListener('click', onDocClick); });
 
     onMounted(async () => {
+        if (typeof route.query.q === 'string') query.value = route.query.q;
         const id = parseInt(route.query.playerId, 10);
         if (!id) return;
 
@@ -86,33 +105,51 @@
         fetchVideos(data.player);
     });
 
-    async function pickRandomPlayer() {
+    // Searches for a random player matching either the text box or the Advanced dropdowns (never both;
+    // toggleAdvanced clears both on every switch, and the server rejects requests that send both).
+    // An empty text box and no dropdowns gets a fully
+    // random player. On success, the player and the query go in the URL (?playerId=&q=) so the result
+    // can be shared and the search repeated.
+    async function searchPlayers() {
         loading.value = true;
         error.value = null;
         player.value = null;
         statsData.value = null;
+        videos.value = null;
         buttonText.value = 'Loading...';
 
+        const q = query.value.trim();
         const params = new URLSearchParams();
-        for (const [key, arr] of Object.entries(filters.value)) {
-            for (const val of arr) params.append(key, val);
+        if (q) {
+            params.set('q', q);
+        } else {
+            for (const [key, arr] of Object.entries(filters.value)) {
+                for (const val of arr) params.append(key, val);
+            }
         }
-        const res = await fetch(`/api/guys/random-player?${params}`);
-        const data = await res.json();
-        
-        if (!res.ok) {
-            error.value = data.error;
-            loading.value = false;
-            buttonText.value = 'Remember Someone Else';
+
+        let data = {};
+        let ok = false;
+        try {
+            const res = await fetch(`/api/guys/search?${params}`);
+            ok = res.ok;
+            data = await res.json();
+        } catch {
+            data = { error: 'Something went wrong. Try again.' };
+        }
+        interpretation.value = data.interpretation ?? null;
+        loading.value = false;
+        buttonText.value = 'Remember Someone Else';
+
+        if (!ok) {
+            error.value = data.error ?? 'Something went wrong. Try again.';
             return;
         }
         player.value = data.player;
         statsData.value = data.stats;
-        loading.value = false;
-        buttonText.value = 'Remember Someone Else';
         fetchVideos(data.player);
 
-        router.replace({ query: { playerId: player.value.id } });
+        router.replace({ query: { playerId: player.value.id, ...(q ? { q } : {}) } });
     }
 
     function reset() {
@@ -120,9 +157,20 @@
         statsData.value = null;
         error.value = null;
         videos.value = null;
+        interpretation.value = null;
+        query.value = '';
         buttonText.value = 'Remember A Guy';
         filters.value = { position: [], school: [], conference: [], year: [] };
         router.replace({ query: {} });
+    }
+
+    // Switches between the search box (AI search) and the Advanced dropdowns (no AI). Only one is
+    // shown at a time, and both are cleared on every switch, so a search only ever uses one of them.
+    function toggleAdvanced() {
+        showAdvanced.value = !showAdvanced.value;
+        query.value = '';
+        filters.value = { position: [], school: [], conference: [], year: [] };
+        for (const key of Object.keys(isFilterOpen.value)) isFilterOpen.value[key] = false;
     }
 
     async function fetchVideos(p) {
@@ -190,9 +238,23 @@
 </script>
 
 <template>
+    <h2>REMEMBER SOME GUYS</h2>
+    <p>Sit back and be reminded of Some Guys of yore</p>
+    <button type="button" class="button-alternate search-by" @click="toggleAdvanced">
+        {{ showAdvanced ? 'Search by description' : 'Search by filter' }}
+    </button>
     <div class="guys">
-        <div class="intro">
-            <div class="filters">
+        <form class="intro" @submit.prevent="searchPlayers">
+            <input
+                v-show="!showAdvanced"
+                v-model="query"
+                class="search-input"
+                type="text"
+                :maxlength="MAX_QUERY_LENGTH"
+                :placeholder="placeholder"
+                aria-label="Describe the kind of player to remember"
+            />
+            <div v-show="showAdvanced" class="filters">
                 <div v-for="f in FILTER_DEFS" :key="f.key" class="filter-group" :class="{ disabled: isFilterDisabled(f) }" :ref="el => { if (el) groupRefs[f.key] = el }">
                     <div class="filter-list" :class="{ open: isFilterOpen[f.key] }">
                         <label class="checkbox-item filter-name" @click="!isFilterDisabled(f) && toggleFilter(f.key)">
@@ -208,15 +270,15 @@
                     </div>
                 </div>
             </div>
+            <p v-if="interpretation" class="interpretation">Searching for: {{ interpretation }}</p>
             <p v-if="error" class="error-msg">{{ error }}</p>
             <div class="button-row">
-                <button :class="{ loading }" :disabled="loading" @click="pickRandomPlayer">
+                <button type="submit" :class="{ loading }" :disabled="loading">
                     {{ buttonText }}
                 </button>
-                <button class="button-alternate reverse" @click="reset">Reset</button>
+                <button type="button" class="button-alternate reverse" @click="reset">Reset</button>
             </div>
-        </div>
-
+        </form>
         <template v-if="player">
             <div class="player-card">
                 <h2>{{ player.firstName }} {{ player.lastName }}</h2>
@@ -299,11 +361,16 @@
     @use '../assets/base';
     @use '../assets/main.scss';
 
+    button.search-by {
+        margin-top: 20px;
+        padding: 15px;
+    }
     .guys {
+        align-items: center;
         display: flex;
         flex-direction: column;
-        align-items: center;
         gap: 50px;
+        margin-top: 30px;
 
         @media screen and (max-width: 600px) {
             gap: 0;
@@ -327,6 +394,29 @@
             color: base.$color-text;
             font-size: 1.1rem;
             opacity: 0.8;
+        }
+        .search-input {
+            background: base.$color-background;
+            border: 1px solid base.$ptku-blue;
+            border-radius: 6px;
+            color: base.$color-text;
+            font: inherit;
+            font-size: 1rem;
+            max-width: 700px;
+            padding: 12px 14px;
+            width: 100%;
+
+            &:focus {
+                border-color: base.$ptku-pink;
+                outline: none;
+            }
+            &::placeholder {
+                color: base.$color-text;
+                opacity: 0.45;
+            }
+        }
+        .interpretation {
+            font-size: 0.9rem;
         }
         .filters {
             display: flex;
@@ -502,23 +592,6 @@
             gap: 5px;
             padding: 10px 15px;
             margin-top: 50px;
-        }
-    }
-
-    .pick-another {
-        background: none;
-        border: none;
-        color: base.$ptku-blue;
-        cursor: pointer;
-        font-size: 0.85rem;
-        opacity: 0.8;
-        padding: 4px 0;
-        text-decoration: underline;
-        text-underline-offset: 3px;
-        white-space: nowrap;
-
-        &:hover {
-            opacity: 1;
         }
     }
 
