@@ -252,7 +252,6 @@ export function buildCandidates(statRows, draftPicks, season) {
         const stat = VOLUME_STATS.find(s => s.category === row.playerStatCategory?.name && s.type === row.playerStatType?.name);
         if (!stat) continue;
         const id = Number(row.athleteId);
-        if (id < 0) continue;
         let candidate = byId.get(id);
         if (!candidate) {
             candidate = { id, position: row.athlete?.position?.abbreviation ?? null, volume: {}, drafted: false };

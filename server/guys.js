@@ -95,7 +95,7 @@ export async function searchPlayers(request, env) {
     const loaded = candidate && await loadPlayer(candidate.id, env);
     if (!loaded) return notFound('No guys match that search. Try something broader.');
 
-    return Response.json({ ...loaded, interpretation });
+    return Response.json({ ...loaded, interpretation});
 }
 
 // Collapses whitespace and removes characters that could break out of the prompt's <query> tags.
@@ -275,7 +275,6 @@ async function getTeamSeasonCandidates({ teamId, school, season }, latestSeason,
 
 // QUESTIONS
 // Does candidate picker need to be shuffled AND THEN batched?
-// Does getTeamSeasonCandidates method of caching mean a player could be cached multiple times under different queries?
 
 // Picks a random player who matches `filter` from a random team-season in `teamSeasons`.
 // Team-seasons are tried in shuffled batches of TEAM_SEASON_BATCH, up to MAX_TEAM_SEASON_TRIES, so a
@@ -285,7 +284,7 @@ async function pickCandidate(teamSeasons, filter, latestSeason, env) {
     for (let i = 0; i < order.length; i += TEAM_SEASON_BATCH) {
         const batch = order.slice(i, i + TEAM_SEASON_BATCH);
         const lists = await Promise.all(batch.map(ts => getTeamSeasonCandidates(ts, latestSeason, env)));
-        const eligible = lists.flat().filter(c => matchesPositions(c, filter.positions) && meetsProminence(c, filter.prominence));
+        const eligible = lists.flat().filter(c => matchesPositions(c, filter.positions) && meetsProminence(c, filter.prominence) && c.id > 0);
         if (eligible.length) return randomItem(eligible);
     }
     return null;
