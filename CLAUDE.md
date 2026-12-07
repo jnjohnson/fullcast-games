@@ -21,7 +21,7 @@ Full-stack app on **Cloudflare Workers** with a **Vue 3 SPA** frontend. All play
 - **`index.js`**: Worker entry point. Routes by pathname:
   - `GET  /api/transfer-wizard/get-players?difficulty=` → `getPlayers`
   - `POST /api/transfer-wizard/submit` → `checkAnswer`
-  - `GET  /api/guys/random-player` → `getRandomPlayer` (filter query params, see below)
+  - `GET  /api/guys/search?q=<text>` or `GET  /api/guys/search[?position=&school=&conference=&year=]` → `searchPlayers` (text or dropdowns, never both)
   - `GET  /api/guys/player?playerId=` → `getPlayerById`
   - `GET  /api/guys/player-stats` → `getPlayerStats`
   - `GET  /api/guys/videos?firstName=&lastName=&position=` → `getPlayerHighlights`
@@ -40,10 +40,12 @@ Full-stack app on **Cloudflare Workers** with a **Vue 3 SPA** frontend. All play
 - **`moreOrLess.js`**: More or Less game logic (see Game Flow). Exports pure helpers `winPct`, `sumStatRows`, `isCorrect` and `formatValue` for unit tests.
 - **`ladder.js`**: The Ladder game logic (see Game Flow). Exports pure helpers `offseasonYear`, `subjectKey`, `predictStartingQB`, `toGameEntry`, `findAnswer`, `chooseQuestion`, `latestPoll` and `searchIndex` for unit tests.
 - **`guys.js`**: Guys page logic:
-  - `getRandomPlayer(request, env)` reads the filters with `searchParams.getAll()` for `position`, `school`, `conference`, and `year`, so a key may repeat (e.g. `?position=QB&position=WR`). It builds an `athlete_bool_exp` `where` clause using `_in`, counts the matches with `athleteAggregate`, then picks a random offset. It retries until it finds a player with stats. Returns 404 `{ error }` if nothing matches.
-  - `getPlayerById` returns the same `{ player, stats }` shape as `getRandomPlayer`.
+  - `searchPlayers(request, env)` finds a random player from either a free-text query (AI search) or the Advanced dropdowns (no AI), never both (see Game Flow (Guys search)). Returns `{ player, stats, interpretation }`.
+  - `getPlayerById` returns `{ player, stats }`, the same shape as `searchPlayers` minus `interpretation`.
   - `getPlayerStats(playerId, env)` takes a **numeric ID**, not a Request. It returns the stat map directly: `{ [category]: { statNames: [], seasons: [{ season, team, stats: {} }] } }`. It sums per-game `gamePlayerStat` rows into season totals and computes AVG, FG %, and XP %.
   - `getPlayerHighlights` wraps `youtube.js`.
+- **`guysFilters.js`**: Pure helpers for the Guys search, with no I/O: allowlists (`POSITION_GROUPS`, `CONFERENCES`, `PROMINENCE`), `STARTER_BARS`, `sanitizeFilter`, `filterFromParams`, `ADVANCED_FILTER_PARAMS`, `resolveScope`, `buildCandidates`, `meetsProminence`, `matchesPositions` and `describeFilter`.
+- **`guysParser.js`**: `parseGuysQuery(query, env)` makes one Claude (`claude-haiku-5-5`) call with structured outputs (`FILTER_SCHEMA`) and returns `{ filter }` or `{ refused: true }`. Its output is untrusted and always goes through `sanitizeFilter`.
 - **`youtube.js`**: `getPlayerVideos()` searches YouTube Data API v3 for 4 highlight videos. Results are cached in KV under `yt:First_Last_POS` for 24h.
 
 ### Frontend (`src/`)
@@ -54,15 +56,27 @@ Full-stack app on **Cloudflare Workers** with a **Vue 3 SPA** frontend. All play
 - **`views/Ladder.vue`**: The Ladder. It shows the subject card and the question prompt, plus a guess box built on `components/AutocompleteInput.vue`. It also has five miss markers and a one-time **Lifeline** button that swaps the guess box for 4 choice buttons. Solved questions stay on screen as rungs, each with its answer in green (`history`). A rung that continues the chain is joined to the one above by a connector line, and only rungs that start a chain show the subject card. A correct guess loads the next question below the last rung, with no Next button, then calls the autocomplete's `focus()` to scroll the new text box to the center of the screen. The best score is stored in `localStorage` under `ladder-best-score`.
 - **`components/AutocompleteInput.vue`**: A dependency-free combobox. It debounces requests to `/api/ladder/search` and supports keyboard navigation (↑/↓/Enter/Esc) and closing on an outside click. It emits `select` with `{ id, name, detail }`, or with `null` when the text is edited after a pick, and exposes `clear()` and `focus()`. `focus()` scrolls the input to the center of the screen and focuses it.
 - **`views/Guys.vue`**: "Remember A Guy" random player lookup.
-  - Filters are driven by the `FILTER_DEFS` array (`position`, `school`, `conference`, `year`), which renders one custom checkbox dropdown per filter in a `v-for` loop. Option lists (`POSITIONS`, `SCHOOLS`, `CONFERENCES`, `YEARS`) are hardcoded constants. `SCHOOLS` names must match CFBD `team.school` values exactly.
+  - The main input is a text box (`query`, max 200 characters). Submitting the form calls `searchPlayers()`, which sends either `q` or the dropdown selections to `/api/guys/search`. The two are either/or: the box is hidden while the advanced filters are shown (`showAdvanced`), and `toggleAdvanced()` clears both the box and the dropdowns on every switch. The server's `interpretation` is shown as "Searching for: ..." under the box.
+  - The dropdowns sit in a collapsible "advanced filters" section (`showAdvanced`). Filters are driven by the `FILTER_DEFS` array (`position`, `school`, `conference`, `year`), which renders one custom checkbox dropdown per filter in a `v-for` loop. Option lists (`POSITIONS`, `SCHOOLS`, `CONFERENCES`, `YEARS`) are hardcoded constants and must match the server's allowlists in `guysFilters.js`. `SCHOOLS` names must match CFBD `school` values.
   - Each dropdown trigger shows the current selections, comma-separated. `formatYearChips` collapses consecutive years into ranges (e.g. `2012 - 2018`).
   - School and conference are mutually exclusive: selecting one disables the other (`isFilterDisabled`).
   - `toggleFilter` opens one dropdown and closes the rest. A document click listener (`onDocClick` with `groupRefs`) closes dropdowns when the user clicks outside them.
-  - The Reset button calls `reset()`, which clears the filters, player, stats, videos, and the `?playerId=` query param.
-  - Loading a player writes `?playerId=` to the URL, so a player can be shared by link. On mount, the page loads that player if the param is present.
+  - The Reset button calls `reset()`, which clears the text box, filters, player, stats, videos, and the URL query params.
+  - Loading a player writes `?playerId=` (and `?q=` when there's a query) to the URL, so a player can be shared by link. On mount, the page restores the query and loads that player if the params are present.
   - The page shows a stats table per category and embedded YouTube highlight iframes.
 - **`assets/base.scss`**: Global SCSS variables (dark theme, cyan `$ptku-blue` `#50EFEC` primary, magenta `$ptku-pink` `#D12CDC` secondary).
 - **`assets/main.scss`**: Global button styles. `.button-alternate` is the magenta secondary button.
+
+## Game Flow (Guys search)
+
+The user describes the kind of player to remember ("Prominent Michigan players from the Rich Rod era"). Claude turns the text into filters. The server then picks a random matching player from CFBD. The model never sees CFBD data, and its words never reach the page.
+
+1. **Parse**: `q` is trimmed, stripped of `<>` and control characters, and capped at `MAX_QUERY_LENGTH` (200). `parseGuysQuery` returns `{ understood, schools, conferences, coaches, positions, seasonStart, seasonEnd, prominence }`. The raw result is cached in KV under `guys:parse:v<PARSE_CACHE_VERSION>:<sha256 of lowercased q>` for 30 days, including "not understood" results. Bump `PARSE_CACHE_VERSION` after changing the prompt or schema. Model calls (cache misses only) are rate limited per IP by the `GUYS_PARSE_LIMITER` binding (10 per minute, in `wrangler.jsonc`). Errors: 400 too long, 422 not understood or refused, 429 rate limited, 503 API error.
+2. **Validate**: `sanitizeFilter` drops anything not on an allowlist, caps list lengths, and turns the season range into `years` (clamped to `FIRST_STATS_SEASON` (2004), when CFBD's per-game stats begin, through `latestStatsSeason()`). A search with no text uses `filterFromParams` instead, which builds the filter from the dropdown params with the same allowlists (and larger list caps). Dropdown searches never call the model, and their prominence is always `any`. A request with both `q` and dropdown params gets a 400.
+3. **Scope**: `resolveScope` turns the filter into a list of team-seasons. It uses the team directory (CFBD `historicalTeam`, FBS + FCS since 2004, one row per stretch of conference membership, cached as `guys:teams`) and coach tenures (`coach` matched by last name, then first name, cached as `guys:coach:<name>`). Coaches limit the scope to their seasons. Schools and conferences narrow it, using conference membership in each season, with Pac-10/Pac-12 and Big East/American Athletic treated as the same conference. With no school, conference or coach, only FBS teams are searched. School names match loosely (`normalizeName` plus `SCHOOL_ALIASES`).
+4. **Pick**: `pickCandidate` shuffles the team-seasons and loads candidates for up to 12 of them, 4 at a time, until one has a player matching `positions` and `prominence`. A team-season's candidates come from one CFBD request: `VOLUME_STATS` rows (pass attempts, carries, receptions, tackles, FG attempts, punts) plus the school's draft picks in the following 5 years. They're cached as `guys:ts:<teamId>:<season>`: 1 day for the latest season, 30 days for the 5 before it, 180 days otherwise.
+5. **Prominence**: `any` = had volume stats that season. `starter` = met a `STARTER_BARS` mark that season, or was drafted. `star` = drafted. CFBD has no stats for offensive linemen, so OL and LS players are only found through the draft (`NO_STAT_POSITIONS`, drafted within 4 years of the season).
+6. The response is `{ player, stats, interpretation }`. `interpretation` is built by `describeFilter` from the validated filter and CFBD coach names only. A 404 includes `interpretation` so the page can show what was searched.
 
 ## Game Flow (Transfer Wizard)
 
@@ -117,3 +131,4 @@ Tests live in `test/` and run in the Workers runtime. The convention is:
 Set these in `.dev.vars` for local dev and as Cloudflare secrets in production:
 - `CFBD_TOKEN`: the `Authorization` header value for the CFBD API (e.g. `Bearer ...`).
 - `YOUTUBE_API_KEY`: the YouTube Data API v3 key.
+- `ANTHROPIC_API_KEY`: the Claude API key used by the Guys search parser. The Worker runs with the `nodejs_compat` flag because the Anthropic SDK imports Node built-ins.
