@@ -1,5 +1,12 @@
 import { cfbdGql } from './cfbd.js';
+import { kvGet, kvPut } from './kv.js';
+import { randomItem, shuffle } from './utils.js';
 import { getPlayerVideos } from './youtube.js';
+import { parseGuysQuery } from './guysParser.js';
+import {
+    FIRST_STATS_SEASON, VOLUME_STATS, ADVANCED_FILTER_PARAMS, latestStatsSeason, normalizeName, sanitizeFilter, filterFromParams,
+    resolveScope, buildCandidates, meetsProminence, matchesPositions, describeFilter,
+} from './guysFilters.js';
 
 // GraphQL fragment for athlete fields shared across queries.
 // Maps AthleteTeam entries to seasons using startYear as the season year.
@@ -15,127 +22,307 @@ const ATHLETE_FIELDS = `
     }
 `;
 
-// Returns a single random player's compiled statistics from the CFBD database as a JSON response.
-// Picks a random row using athleteAggregate count + random offset. Returns 404 if empty.
-// Response body: 
-// { player: {
-//      id: Int
-//      firstName: String
-//      lastName: String
-//      position: {
-//          abbreviation: String
-//      }
-//      athleteTeams: [{
-// 			startYear: String
-// 			team: {
-// 				school: String
-// 			}
-// 		}]
-//  },
-//  stats: {
-// 	    statType (String): {
-// 		    statNames: [String]
-//      }
-// 		seasons: [{
-//          season: Int
-//          stats: {statname (String): statValue (Int)}
-//      }]
-//  }
-// }
-export async function getRandomPlayer(request, env) {
+// ─── Search ──────────────────────────────────────────────────────────────────
+
+export const MAX_QUERY_LENGTH = 200;
+
+// Bump to throw away every cached parse, e.g. after changing the parser prompt or schema.
+const PARSE_CACHE_VERSION = 1;
+const DAY = 24 * 60 * 60;
+const PARSE_TTL = 30 * DAY;
+const TEAM_DIRECTORY_TTL = 30 * DAY;
+const COACH_TTL = 30 * DAY;
+
+// Team-seasons are searched in parallel batches of this size, up to MAX_TEAM_SEASON_TRIES in total.
+const TEAM_SEASON_BATCH = 4;
+const MAX_TEAM_SEASON_TRIES = 12;
+
+// A draft pick counts for a team-season if it came within this many years after the season.
+const DRAFT_LOOKAHEAD = 5;
+
+// CFBD caps list queries at 1000 rows, so long lists are fetched in pages.
+const PAGE_SIZE = 1000;
+
+const NOT_UNDERSTOOD = 'Couldn\'t turn that into a search. Try something like "Prominent Michigan players from the Rich Rod era".';
+
+// GET /api/guys/search?q=<text>  or  GET /api/guys/search[?position=&school=&conference=&year=]
+// Finds one random player, either from a free-text description (AI search) or from the Advanced
+// dropdowns (no AI), never both. The text goes to Claude (cached in KV by text), which returns
+// filters. Either way the filter is validated, turned into a list of team-seasons, and a random
+// team-season is searched for a matching player. No text and no dropdowns gets any FBS player.
+// Response: { player, stats, interpretation }, same player/stats shape as getPlayerById.
+// Errors: 400 query too long or text sent with dropdowns, 422 query not understood, 429 rate limited,
+// 503 parser unavailable, 404 nothing matched (with `interpretation` so the page can show what was searched).
+export async function searchPlayers(request, env) {
     const params = new URL(request.url).searchParams;
-    const filters = {
-        position:   params.getAll('position'),
-        school:     params.getAll('school'),
-        conference: params.getAll('conference'),
-        year:       params.getAll('year').map(Number).filter(Boolean),
+    const query = normalizeQuery(params.get('q') ?? '');
+    if (query.length > MAX_QUERY_LENGTH) {
+        return Response.json({ error: `Prompt length must be under ${MAX_QUERY_LENGTH} characters.` }, { status: 400 });
     }
-    let stats = {};
-    let player = {};
+    if (query && ADVANCED_FILTER_PARAMS.some(key => params.has(key))) {
+        return Response.json({ error: 'Use either the search box or the advanced filters, not both.' }, { status: 400 });
+    }
 
-    const where = {};
-    if (filters.position?.length) {
-        where.position = { abbreviation: { _in: filters.position } };
+    const latestSeason = latestStatsSeason();
+    let filter;
+    if (query) {
+        const parsed = await getParsedQuery(query, request, env);
+        if (parsed.error) return Response.json({ error: parsed.error }, { status: parsed.status });
+        filter = sanitizeFilter(parsed.filter, latestSeason);
+    } else {
+        filter = filterFromParams(params, latestSeason);
     }
-    if (filters.school?.length || filters.conference?.length || filters.year?.length) {
-        const teamWhere = {};
-        if (filters.school?.length) {
-            teamWhere.team = { school: { _in: filters.school } };
+
+    const [teams, coaches] = await Promise.all([
+        getTeamDirectory(env),
+        filter.coaches.length ? getCoachSeasons(filter.coaches, env) : { seasons: [], names: [], unmatched: [] },
+    ]);
+    const interpretation = describeFilter(filter, coaches.names);
+    const notFound = error => Response.json({ error, interpretation }, { status: 404 });
+
+    if (coaches.unmatched.length && !coaches.names.length) {
+        return notFound(`Couldn't find a coach named ${coaches.unmatched.join(' or ')}.`);
+    }
+    const scope = resolveScope(filter, teams, coaches.seasons, latestSeason);
+    if (!scope.teamSeasons.length) {
+        if (scope.unmatchedSchools.length) {
+            return notFound(`Couldn't find ${scope.unmatchedSchools.join(' or ')}.`);
         }
-        if (filters.conference?.length) {
-            teamWhere.team = { ...teamWhere.team, conference: {_in: filters.conference } };
-        }
-        if (filters.year?.length) {
-            teamWhere.startYear = { _in: filters.year };
-        }
-        where.athleteTeams = teamWhere;
+        return notFound(`No seasons to search. Stats start in ${FIRST_STATS_SEASON}.`);
     }
 
-    const hasWhere = Object.keys(where).length > 0;
-    const countData = await cfbdGql(
-        hasWhere
-            ? `query($where: AthleteBoolExp) { athleteAggregate(where: $where) { aggregate { count } } }`
-            : `query { athleteAggregate { aggregate { count } } }`,
-        hasWhere ? { where } : {},
-        env
-    );
-    const cnt = countData.athleteAggregate.aggregate.count;
+    const candidate = await pickCandidate(scope.teamSeasons, filter, latestSeason, env);
+    const loaded = candidate && await loadPlayer(candidate.id, env);
+    if (!loaded) return notFound('No guys match that search. Try something broader.');
 
-    if (cnt === 0) {
-        return new Response(JSON.stringify({ error: 'No players match these filters' }), { status: 404 });
-    }
-
-    while (Object.keys(stats).length === 0) {
-        const offset = Math.floor(Math.random() * cnt);
-        const data = await cfbdGql(
-            hasWhere
-                ? `query($offset: Int!, $where: AthleteBoolExp) { athlete(limit: 1, offset: $offset, where: $where) { ${ATHLETE_FIELDS} } }`
-                : `query($offset: Int!) { athlete(limit: 1, offset: $offset) { ${ATHLETE_FIELDS} } }`,
-            hasWhere ? { offset, where } : { offset },
-            env
-        );
-        player = data.athlete[0];
-
-        if (!player) {
-            continue;
-        }
-        stats = await getPlayerStats(player.id, env);
-    }
-    return Response.json({
-        player,
-        stats
-    });
+    return Response.json({ ...loaded, interpretation });
 }
 
-// Fetches a single player by ID from the CFBD GraphQL API.
-// Requires a `playerId` query parameter (integer). Returns 400 if missing, 404 if not found.
-// Response body is same shape as getRandomPlayer.
-export async function getPlayerById(request, env) {
-    let stats = {};
-    let player = {};
-    const playerId = parseInt(new URL(request.url).searchParams.get('playerId'), 10);
-    
-    if (!playerId) {
-        return new Response(JSON.stringify({ error: 'Missing playerId' }), { status: 400 });
+// Collapses whitespace and removes characters that could break out of the prompt's <query> tags.
+export function normalizeQuery(text) {
+    return text.replace(/[<>\u0000-\u001f]/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+// Returns the hex SHA-256 of `text`.
+async function sha256(text) {
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+    return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+// Returns { filter } (the model's raw filter) for `query`, or { error, status }.
+// Parses are cached in KV by the lowercased query, including ones the model didn't understand,
+// so repeating a query never calls the model twice. Calls to the model are rate limited per IP
+// with the GUYS_PARSE_LIMITER binding when it is configured.
+async function getParsedQuery(query, request, env) {
+    const cacheKey = `guys:parse:v${PARSE_CACHE_VERSION}:${await sha256(query.toLowerCase())}`;
+    let filter = await kvGet(cacheKey, env);
+
+    if (!filter) {
+        if (env.GUYS_PARSE_LIMITER) {
+            const ip = request.headers.get('CF-Connecting-IP') ?? 'unknown';
+            const { success } = await env.GUYS_PARSE_LIMITER.limit({ key: ip });
+            if (!success) return { error: 'Slow down! Try again in a minute.', status: 429 };
+        }
+
+        let result;
+        try {
+            result = await parseGuysQuery(query, env);
+        } catch (e) {
+            console.error('Guys query parse failed', e);
+            return { error: 'Search is unavailable right now. Try again later.', status: 503 };
+        }
+        filter = result.refused || !result.filter || typeof result.filter !== 'object'
+            ? { understood: false }
+            : result.filter;
+        await kvPut(cacheKey, filter, env, PARSE_TTL);
     }
 
+    if (!filter.understood) return { error: NOT_UNDERSTOOD, status: 422 };
+    return { filter };
+}
+
+// Fetches every page of a CFBD list query. `query` must take `$offset: Int!` and use `limit: PAGE_SIZE`
+// on the list field `field`. Returns the concatenated rows.
+async function fetchAllPages(query, variables, field, env) {
+    const rows = [];
+    for (let offset = 0; ; offset += PAGE_SIZE) {
+        const page = (await cfbdGql(query, { ...variables, offset }, env))[field];
+        rows.push(...page);
+        if (page.length < PAGE_SIZE) return rows;
+    }
+}
+
+// Returns the FBS and FCS team directory since FIRST_STATS_SEASON from CFBD `historicalTeam`:
+// [{ teamId, school, conference, classification, startYear, endYear }], one row per stretch of
+// conference membership (endYear is null for the current one). Cached in KV under `guys:teams`.
+async function getTeamDirectory(env) {
+    const cacheKey = 'guys:teams';
+    const cached = await kvGet(cacheKey, env);
+    if (cached) return cached;
+
+    const rows = await fetchAllPages(`
+        query($where: historicalTeamBoolExp, $offset: Int!) {
+            historicalTeam(where: $where, orderBy: { id: ASC }, limit: ${PAGE_SIZE}, offset: $offset) {
+                id school conference classification startYear endYear
+            }
+        }
+    `, { where: {
+        classification: { _in: ['fbs', 'fcs'] },
+        _or: [{ endYear: { _isNull: true } }, { endYear: { _gte: FIRST_STATS_SEASON } }],
+    } }, 'historicalTeam', env);
+
+    const teams = rows.map(({ id, ...rest }) => ({ teamId: id, ...rest }));
+    await kvPut(cacheKey, teams, env, TEAM_DIRECTORY_TTL);
+    return teams;
+}
+
+// Looks up one coach by full name and returns his seasons since FIRST_STATS_SEASON, or null if CFBD has
+// no such coach. Matches on last name; when several coaches share it, keeps those whose first name
+// also matches (or all of them, if none do). Cached in KV under `guys:coach:<name>`.
+// Returns { names: string[], seasons: [{ teamId, school, season }] } | null.
+async function getCoach(fullName, env) {
+    const key = normalizeName(fullName);
+    const cacheKey = `guys:coach:${key}`;
+    const cached = await kvGet(cacheKey, env);
+    if (cached) return cached.names.length ? cached : null;
+
+    const words = fullName.replace(/[^\p{L}\s'-]/gu, ' ').split(/\s+/).filter(Boolean)
+        .filter(w => !/^(jr|sr|ii|iii|iv)$/i.test(w));
+    const lastName = words.at(-1);
+    let result = { names: [], seasons: [] };
+
+    if (lastName) {
+        const data = await cfbdGql(`
+            query($lastName: String!, $since: smallint!) {
+                coach(where: { lastName: { _ilike: $lastName } }) {
+                    firstName lastName
+                    seasons(where: { year: { _gte: $since } }) { year team { teamId school } }
+                }
+            }
+        `, { lastName, since: FIRST_STATS_SEASON }, env);
+
+        let matches = data.coach.filter(c => c.seasons.length);
+        const firstName = normalizeName(words.slice(0, -1).join(''));
+        if (matches.length > 1 && firstName) {
+            const byFirst = matches.filter(c => normalizeName(c.firstName) === firstName);
+            if (byFirst.length) matches = byFirst;
+        }
+        result = {
+            names: matches.map(c => `${c.firstName} ${c.lastName}`),
+            seasons: matches.flatMap(c => c.seasons.map(s => ({ teamId: s.team.teamId, school: s.team.school, season: s.year }))),
+        };
+    }
+
+    await kvPut(cacheKey, result, env, COACH_TTL);
+    return result.names.length ? result : null;
+}
+
+// Looks up each coach name. Returns { names, seasons, unmatched }: the CFBD names and combined seasons
+// of the coaches found, and the requested names that matched nobody.
+async function getCoachSeasons(coachNames, env) {
+    const results = await Promise.all(coachNames.map(name => getCoach(name, env)));
+    return {
+        names: results.flatMap(r => r?.names ?? []),
+        seasons: results.flatMap(r => r?.seasons ?? []),
+        unmatched: coachNames.filter((_, i) => !results[i]),
+    };
+}
+
+// Returns the candidate players for one team-season (see buildCandidates), from one CFBD request for its
+// volume stats and the school's draft picks in the following years. Cached in KV under
+// `guys:ts:<teamId>:<season>`: 1 day for the latest season, 30 days for recent ones (players are still
+// being drafted), 180 days otherwise.
+async function getTeamSeasonCandidates({ teamId, school, season }, latestSeason, env) {
+    const cacheKey = `guys:ts:${teamId}:${season}`;
+    const cached = await kvGet(cacheKey, env);
+    if (cached) return cached;
+
+    const stats = {
+        gameTeam: { teamId: { _eq: teamId }, game: { season: { _eq: season } } },
+        _or: VOLUME_STATS.map(s => ({
+            playerStatCategory: { name: { _eq: s.category } },
+            playerStatType: { name: { _eq: s.type } },
+        })),
+    };
+    const draft = {
+        collegeTeam: { school: { _eq: school } },
+        year: { _gt: season, _lte: season + DRAFT_LOOKAHEAD },
+    };
+    const STAT_FIELDS = 'athleteId stat playerStatCategory { name } playerStatType { name } athlete { position { abbreviation } }';
+
+    const first = await cfbdGql(`
+        query($stats: GamePlayerStatBoolExp, $draft: DraftPicksBoolExp) {
+            gamePlayerStat(where: $stats, orderBy: { id: ASC }, limit: ${PAGE_SIZE}) { ${STAT_FIELDS} }
+            draftPicks(where: $draft) { year collegeAthleteRecord { id position { abbreviation } } }
+        }
+    `, { stats, draft }, env);
+
+    let statRows = first.gamePlayerStat;
+    if (statRows.length === PAGE_SIZE) {
+        const rest = await fetchAllPages(`
+            query($stats: GamePlayerStatBoolExp, $offset: Int!) {
+                gamePlayerStat(where: $stats, orderBy: { id: ASC }, limit: ${PAGE_SIZE}, offset: $offset) { ${STAT_FIELDS} }
+            }
+        `, { stats }, 'gamePlayerStat', env);
+        statRows = rest;
+    }
+
+    const candidates = buildCandidates(statRows, first.draftPicks, season);
+    const ttl = season >= latestSeason ? DAY : season >= latestSeason - DRAFT_LOOKAHEAD ? 30 * DAY : 180 * DAY;
+    await kvPut(cacheKey, candidates, env, ttl);
+    return candidates;
+}
+
+// QUESTIONS
+// Does candidate picker need to be shuffled AND THEN batched?
+// Does getTeamSeasonCandidates method of caching mean a player could be cached multiple times under different queries?
+
+// Picks a random player who matches `filter` from a random team-season in `teamSeasons`.
+// Team-seasons are tried in shuffled batches of TEAM_SEASON_BATCH, up to MAX_TEAM_SEASON_TRIES, so a
+// strict filter over a wide scope still finishes quickly. Returns a candidate ({ id, ... }) or null.
+async function pickCandidate(teamSeasons, filter, latestSeason, env) {
+    const order = shuffle(teamSeasons).slice(0, MAX_TEAM_SEASON_TRIES);
+    for (let i = 0; i < order.length; i += TEAM_SEASON_BATCH) {
+        const batch = order.slice(i, i + TEAM_SEASON_BATCH);
+        const lists = await Promise.all(batch.map(ts => getTeamSeasonCandidates(ts, latestSeason, env)));
+        const eligible = lists.flat().filter(c => matchesPositions(c, filter.positions) && meetsProminence(c, filter.prominence));
+        if (eligible.length) return randomItem(eligible);
+    }
+    return null;
+}
+
+// Loads a player and his season stats by CFBD athlete ID.
+// Returns { player, stats } (see getPlayerById for the shape), or null if CFBD has no such athlete.
+async function loadPlayer(playerId, env) {
+    if (playerId < 0) return null;
     const data = await cfbdGql(`
         query($id: bigint!) {
             athleteByPk(id: $id) { ${ATHLETE_FIELDS} }
         }
     `, { id: playerId }, env);
 
-    if (!data.athleteByPk) {
-        return new Response(JSON.stringify({ error: 'Player not found' }), { status: 404 });
+    if (!data.athleteByPk) return null;
+    return { player: data.athleteByPk, stats: await getPlayerStats(playerId, env) };
+}
+
+// Fetches a single player by ID from the CFBD GraphQL API.
+// Requires a `playerId` query parameter (integer). Returns 400 if missing, 404 if not found.
+// Response body:
+// { player: { id, firstName, lastName, jersey, position: { abbreviation },
+//             athleteTeams: [{ startYear, team: { school } }] },
+//   stats: { [category]: { statNames: [String], seasons: [{ season, team, stats: { [statName]: value } }] } } }
+export async function getPlayerById(request, env) {
+    const playerId = parseInt(new URL(request.url).searchParams.get('playerId'), 10);
+
+    if (!playerId) {
+        return new Response(JSON.stringify({ error: 'Missing playerId' }), { status: 400 });
     }
 
-    player = data.athleteByPk;
-    stats = await getPlayerStats(playerId, env);
-
-    return Response.json({
-        player,
-        stats
-    });
+    const loaded = await loadPlayer(playerId, env);
+    if (!loaded) {
+        return new Response(JSON.stringify({ error: 'Player not found' }), { status: 404 });
+    }
+    return Response.json(loaded);
 }
 
 // Fetches season stats for a player from the CFBD GraphQL API.
@@ -250,7 +437,7 @@ export async function getPlayerStats(playerId, env) {
         if (statMap[statType].statNames.includes('AVG')) {
             for (const season of statMap[statType].seasons) {
                 const yards = season.stats['YDS'];
-                const attempts = season.stats['REC'] || season.stats['CAR'] || season.stats['NO'] || Number(season.stats['C/ATT'].split('/')[1]);
+                const attempts = season.stats['REC'] || season.stats['CAR'] || season.stats['NO'] || Number(season.stats['C/ATT']?.split('/')[1]);
                 season.stats['AVG'] = (yards / attempts).toFixed(1);
             }
         }

@@ -1,5 +1,5 @@
 import { getPlayers, checkAnswer } from './transferWizard.js';
-import { getRandomPlayer, getPlayerById, getPlayerStats, getPlayerHighlights } from './guys.js';
+import { searchPlayers, getPlayerById, getPlayerHighlights } from './guys.js';
 import { getQuestion, submitAnswer } from './moreOrLess.js';
 import * as ladder from './ladder.js';
 
@@ -12,8 +12,8 @@ export default {
             return getPlayers(env, difficulty);
 		} else if (pathname === "/api/transfer-wizard/submit"){
             return checkAnswer(request, env);
-        } else if (pathname === "/api/guys/random-player") {
-            return getRandomPlayer(request, env);
+        } else if (pathname === "/api/guys/search") {
+            return searchPlayers(request, env);
         } else if (pathname === "/api/guys/player") {
             return getPlayerById(request, env);
         } else if (pathname === "/api/guys/videos") {
