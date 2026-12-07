@@ -62,7 +62,8 @@ Full-stack app on **Cloudflare Workers** with a **Vue 3 SPA** frontend. All play
   - School and conference are mutually exclusive: selecting one disables the other (`isFilterDisabled`).
   - `toggleFilter` opens one dropdown and closes the rest. A document click listener (`onDocClick` with `groupRefs`) closes dropdowns when the user clicks outside them.
   - The Reset button calls `reset()`, which clears the text box, filters, player, stats, videos, and the URL query params.
-  - Loading a player writes `?playerId=` (and `?q=` when there's a query) to the URL, so a player can be shared by link. On mount, the page restores the query and loads that player if the params are present.
+  - Loading a player writes `?playerId=` to the URL, so a player can be shared by link. On mount, the page restores the query and loads that player if the params are present.
+  - The player card has a share button (`sharePlayer`) that shares the current URL. It opens the native share sheet when `navigator.share` exists. Otherwise it copies the link to the clipboard and shows a check icon for 2 seconds (`linkCopied`).
   - The page shows a stats table per category and embedded YouTube highlight iframes.
 - **`assets/base.scss`**: Global SCSS variables (dark theme, cyan `$ptku-blue` `#50EFEC` primary, magenta `$ptku-pink` `#D12CDC` secondary).
 - **`assets/main.scss`**: Global button styles. `.button-alternate` is the magenta secondary button.

@@ -69,6 +69,8 @@
     const query = ref('');
     const interpretation = ref(null);
     const showAdvanced = ref(false);
+    const linkCopied = ref(false);
+    let linkCopiedTimer = null;
     const placeholder = `e.g. ${EXAMPLE_QUERIES[Math.floor(Math.random() * EXAMPLE_QUERIES.length)]}`;
 
     function onDocClick(e) {
@@ -80,7 +82,10 @@
     }
 
     onMounted(() => { document.addEventListener('click', onDocClick); });
-    onUnmounted(() => { document.removeEventListener('click', onDocClick); });
+    onUnmounted(() => {
+        document.removeEventListener('click', onDocClick);
+        clearTimeout(linkCopiedTimer);
+    });
 
     onMounted(async () => {
         if (typeof route.query.q === 'string') query.value = route.query.q;
@@ -108,7 +113,7 @@
     // Searches for a random player matching either the text box or the Advanced dropdowns (never both;
     // toggleAdvanced clears both on every switch, and the server rejects requests that send both).
     // An empty text box and no dropdowns gets a fully
-    // random player. On success, the player and the query go in the URL (?playerId=&q=) so the result
+    // random player. On success, the player id goes in the URL (?playerId=) so the result
     // can be shared and the search repeated.
     async function searchPlayers() {
         loading.value = true;
@@ -149,7 +154,7 @@
         statsData.value = data.stats;
         fetchVideos(data.player);
 
-        router.replace({ query: { playerId: player.value.id, ...(q ? { q } : {}) } });
+        router.replace({ query: { playerId: player.value.id } });
     }
 
     function reset() {
@@ -190,6 +195,29 @@
         } finally {
             videosLoading.value = false;
         }
+    }
+
+    // Shares a link to the current player. The URL already holds ?playerId= (set when the player
+    // loads), so the link is the current page. Uses the native share sheet where there is one
+    // (mostly mobile). Otherwise it copies the link and swaps the icon to a check for 2 seconds.
+    async function sharePlayer() {
+        const url = window.location.href;
+        if (navigator.share) {
+            try {
+                await navigator.share({ title: `${player.value.firstName} ${player.value.lastName}`, url });
+            } catch {
+                // The user closed the share sheet.
+            }
+            return;
+        }
+        try {
+            await navigator.clipboard.writeText(url);
+        } catch {
+            return;
+        }
+        linkCopied.value = true;
+        clearTimeout(linkCopiedTimer);
+        linkCopiedTimer = setTimeout(() => { linkCopied.value = false; }, 2000);
     }
 
     function uniqueSchools(seasons) {
@@ -239,7 +267,8 @@
 
 <template>
     <h2>REMEMBER SOME GUYS</h2>
-    <p>Sit back and be reminded of Some Guys of yore</p>
+    <p>Sit back and be reminded of Some Guys of yore*</p>
+    <small>*CFBD's player statistics only go back to 2004</small>
     <button type="button" class="button-alternate search-by" @click="toggleAdvanced">
         {{ showAdvanced ? 'Search by description' : 'Search by filter' }}
     </button>
@@ -282,10 +311,21 @@
         <template v-if="player">
             <div class="player-card">
                 <h2>{{ player.firstName }} {{ player.lastName }}</h2>
-                <div class="meta">
-                    <span v-if="player.jersey">#{{ player.jersey }}</span>
-                    <span>{{ player.position?.abbreviation || 'N/A' }}</span>
-                    <span>{{ uniqueSchools(player.athleteTeams) }}</span>
+                <div class="card-right">
+                    <div class="meta">
+                        <span v-if="player.jersey">#{{ player.jersey }}</span>
+                        <span>{{ player.position?.abbreviation || 'N/A' }}</span>
+                        <span>{{ uniqueSchools(player.athleteTeams) }}</span>
+                    </div>
+                    <button
+                        type="button"
+                        class="share-btn"
+                        :title="linkCopied ? 'Link copied' : 'Share this guy'"
+                        :aria-label="linkCopied ? 'Link copied' : 'Share this guy'"
+                        @click="sharePlayer"
+                    >
+                        <i class="fa" :class="linkCopied ? 'fa-check' : 'fa-share-alt'" aria-hidden="true"></i>
+                    </button>
                 </div>
             </div>
 
@@ -361,6 +401,10 @@
     @use '../assets/base';
     @use '../assets/main.scss';
 
+    small {
+        display: block;
+        margin-top: 5px;
+    }
     button.search-by {
         margin-top: 20px;
         padding: 15px;
@@ -422,6 +466,7 @@
             display: flex;
             flex-wrap: wrap;
             gap: 16px;
+            height: 51.43px;
             justify-content: center;
             width: 100%;
         }
@@ -516,6 +561,7 @@
         @media screen and (max-width: 700px) {
             .filters {
                 flex-direction: column;
+                height: auto;
             }
             .filter-group {
                 flex: auto;
@@ -578,6 +624,19 @@
                     content: none;
                 }
             }
+        }
+
+        .card-right {
+            align-items: center;
+            display: flex;
+            gap: 20px;
+        }
+
+        .share-btn {
+            border-radius: 8px;
+            font-size: 1rem;
+            line-height: 1;
+            padding: 8px 10px;
         }
 
         .schools {
