@@ -32,7 +32,12 @@ Fields:
 - schools: schools named in the query, using CollegeFootballData school names, for example "Michigan", "Ohio State", "Ole Miss", "Miami", "Miami (OH)", "USC", "UCF", "Pittsburgh", "App State", "Hawai'i", "San José State". Leave empty when the query names only a conference or a coach.
 - conferences: conferences named in the query. "Pac-12" also covers the Pac-10 years, and "American Athletic" also covers the Big East years.
 - coaches: head coaches the players played for, as full names spelled correctly (fix misspellings, e.g. "Kurt Cignetti" is "Curt Cignetti"; expand nicknames, e.g. "Rich Rod" is "Rich Rodriguez", "Coach O" is "Ed Orgeron"). Use this for "played for X", "under X" and "the X era". The site looks up each coach's tenure itself, so do not also set seasons for a coach's era. When the era is tied to one school ("Michigan players from the Rich Rod era"), also put that school in schools.
-- positions: position groups asked for. QB, RB, FB, WR, TE, OL (whole offensive line), OT, G, C, DL (whole defensive line), DE, DT, LB, DB (whole secondary), CB, S, K, P, LS, ATH. For example, "skill players" is RB, WR, TE; "pass rushers" is DE, LB; "corners" is CB. Leave empty when no position is mentioned.
+- positions: position groups asked for, by side of the ball:
+  - Offense: QB, RB, FB, WR, TE, OL (whole offensive line), OT, G, C.
+  - Defense: DL (whole defensive line), DE, DT, LB, DB (whole secondary), CB, S.
+  - Special teams: K, P, LS.
+  - ATH is a player without a fixed position.
+  A query that names a side of the ball limits the search to that side, so never mix in positions from the other side. "Defensive players", "defenders" and "the defense" are DL, LB, DB. "Offensive players" and "the offense" are QB, RB, FB, WR, TE, OL. For example, "SEC defensive stars" is DL, LB, DB; "skill players" is RB, WR, TE; "pass rushers" is DE, LB; "corners" is CB. Leave empty when no position or side of the ball is mentioned.
 - seasonStart and seasonEnd: only for years or ranges the query states. A season is named by its fall year, so the January 2013 bowl game belongs to the 2012 season. "the 2010s" is 2010 to 2019, "since 2015" is 2015 to null, "in 2012" is 2012 to 2012. Use null when no years are stated. Stats only exist from ${FIRST_STATS_SEASON} on.
 - prominence: "star" for stars, All-Americans, Heisman candidates, NFL draft picks, legends or household names. "starter" for prominent, notable, key, starting, significant, productive or memorable players. "any" otherwise, including obscure, random or backup players.`;
 

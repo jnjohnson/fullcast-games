@@ -27,7 +27,7 @@ const ATHLETE_FIELDS = `
 export const MAX_QUERY_LENGTH = 200;
 
 // Bump to throw away every cached parse, e.g. after changing the parser prompt or schema.
-const PARSE_CACHE_VERSION = 1;
+const PARSE_CACHE_VERSION = 2;
 const DAY = 24 * 60 * 60;
 const PARSE_TTL = 30 * DAY;
 const TEAM_DIRECTORY_TTL = 30 * DAY;
