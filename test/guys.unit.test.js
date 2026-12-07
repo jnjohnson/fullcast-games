@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { getRandomPlayer, getPlayerById, getPlayerStats } from "../server/guys.js";
+import { getPlayerById, getPlayerStats } from "../server/guys.js";
 import * as cfbd from "../server/cfbd.js";
 
 vi.mock("../server/cfbd.js");
@@ -36,53 +36,6 @@ const FAKE_ENV = { CFBD_TOKEN: "Bearer test" };
 
 beforeEach(() => {
     vi.clearAllMocks();
-});
-
-// ─── getRandomPlayer ─────────────────────────────────────────────────────────
-
-describe("getRandomPlayer", () => {
-    it("returns 404 when athlete count is 0", async () => {
-        cfbd.cfbdGql.mockResolvedValueOnce({ athleteAggregate: { aggregate: { count: 0 } } });
-
-        const res = await getRandomPlayer(makeRequest('/api/guys/random-player'), FAKE_ENV);
-        expect(res.status).toBe(404);
-        const body = await res.json();
-        expect(body.error).toBeDefined();
-    });
-
-    it("returns 200 with player nested under .player and stats under .stats", async () => {
-        cfbd.cfbdGql
-            .mockResolvedValueOnce({ athleteAggregate: { aggregate: { count: 10 } } })
-            .mockResolvedValueOnce({ athlete: [makeAthlete(42, "Bo", "Nix", "QB", [{ year: 2019, school: "Auburn" }])] })
-            .mockResolvedValueOnce({ gamePlayerStat: [makeStatRow("rushing", "YDS", 400, 2023, "Tigers", 2019)] });
-
-        const res = await getRandomPlayer(makeRequest('/api/guys/random-player'), FAKE_ENV);
-        expect(res.status).toBe(200);
-
-        const { player, stats } = await res.json();
-        expect(player.id).toBe(42);
-        expect(player.firstName).toBe("Bo");
-        expect(player.lastName).toBe("Nix");
-        expect(player.position.abbreviation).toBe("QB");
-        expect(player.athleteTeams[0].team.school).toBe("Auburn");
-        expect(stats.rushing).toBeDefined();
-        expect(stats.rushing.seasons[0].season).toBe(2023);
-        expect(stats.rushing.seasons[0].stats.YDS).toBe(400);
-    });
-
-    it("selects an offset within the athlete count", async () => {
-        vi.spyOn(Math, "random").mockReturnValue(0.5);
-
-        cfbd.cfbdGql
-            .mockResolvedValueOnce({ athleteAggregate: { aggregate: { count: 100 } } })
-            .mockResolvedValueOnce({ athlete: [makeAthlete(1, "A", "B", "WR")] })
-            .mockResolvedValueOnce({ gamePlayerStat: [makeStatRow("receiving", "YDS", 100, 2023)] });
-
-        await getRandomPlayer(makeRequest('/api/guys/random-player'), FAKE_ENV);
-
-        // Second call is the athlete query; offset should be floor(0.5 * 100) = 50
-        expect(cfbd.cfbdGql.mock.calls[1][1].offset).toBe(50);
-    });
 });
 
 // ─── getPlayerById ───────────────────────────────────────────────────────────

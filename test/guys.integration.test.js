@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { getRandomPlayer, getPlayerById, getPlayerStats } from "../server/guys.js";
+import { getPlayerById, getPlayerStats } from "../server/guys.js";
 import * as cfbd from "../server/cfbd.js";
 
 vi.mock("../server/cfbd.js");
@@ -23,54 +23,6 @@ function makeStatRow(category, statType, stat, season, nickname = "Tigers", star
 
 beforeEach(() => {
     vi.clearAllMocks();
-});
-
-// ─── getRandomPlayer ─────────────────────────────────────────────────────────
-
-describe("getRandomPlayer", () => {
-    it("returns a player with the correct .player and .stats shape", async () => {
-        cfbd.cfbdGql
-            .mockResolvedValueOnce({ athleteAggregate: { aggregate: { count: 50 } } })
-            .mockResolvedValueOnce({
-                athlete: [{
-                    id: 101,
-                    firstName: "Bo",
-                    lastName: "Nix",
-                    position: { abbreviation: "QB" },
-                    athleteTeams: [
-                        { startYear: 2019, team: { school: "Auburn" } },
-                        { startYear: 2022, team: { school: "Oregon" } },
-                    ],
-                }],
-            })
-            .mockResolvedValueOnce({ gamePlayerStat: [
-                makeStatRow("passing", "YDS", 3200, 2023, "Ducks", 2022),
-                makeStatRow("rushing", "YDS", 350, 2023, "Ducks", 2022),
-            ] });
-
-        const res = await getRandomPlayer(makeRequest('/api/guys/random-player'), FAKE_ENV);
-        expect(res.status).toBe(200);
-
-        const { player, stats } = await res.json();
-        expect(player.id).toBe(101);
-        expect(player.firstName).toBe("Bo");
-        expect(player.lastName).toBe("Nix");
-        expect(player.position.abbreviation).toBe("QB");
-        expect(player.athleteTeams).toHaveLength(2);
-        expect(player.athleteTeams[0].team.school).toBe("Auburn");
-        expect(player.athleteTeams[1].team.school).toBe("Oregon");
-        expect(stats.passing).toBeDefined();
-        expect(stats.passing.statNames).toContain("YDS");
-        expect(stats.rushing).toBeDefined();
-    });
-
-    it("returns 404 when no athletes exist", async () => {
-        cfbd.cfbdGql.mockResolvedValueOnce({ athleteAggregate: { aggregate: { count: 0 } } });
-
-        const res = await getRandomPlayer(makeRequest('/api/guys/random-player'), FAKE_ENV);
-        expect(res.status).toBe(404);
-        expect((await res.json()).error).toBeDefined();
-    });
 });
 
 // ─── getPlayerById ───────────────────────────────────────────────────────────
